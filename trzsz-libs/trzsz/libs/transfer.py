@@ -20,12 +20,24 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import errno
 import os
+import stat
 import sys
 import time
 import select
 import hashlib
 from . import utils
+
+try:
+    string_types = (basestring, )
+except NameError:  # Python 3
+    string_types = (str, )
+
+try:
+    integer_types = (int, long)
+except NameError:  # Python 3
+    integer_types = (int, )
 
 
 def send_action(confirm, version, remote_is_windows):
@@ -246,106 +258,334 @@ def recv_file_num(callback):
     return num
 
 
-def get_new_name(path, name):
-    if not os.path.exists(os.path.join(path, name)):
+def is_path_within_dir(path, directory, allow_same):
+    """Return whether path is lexically inside directory.
+
+    Symbolic links are not resolved. The receive path is checked one
+    component at a time by create_dir_or_file().
+    """
+    if (not isinstance(path, string_types) or not path or not isinstance(directory, string_types) or not directory):
+        return False
+
+    try:
+        abs_path = os.path.abspath(path)
+        abs_dir = os.path.abspath(directory)
+        rel_path = os.path.relpath(abs_path, abs_dir)
+    except (OSError, TypeError, ValueError, AttributeError):
+        # On Windows, relpath() may fail for paths on different drives.
+        # Python 2 may raise AttributeError for invalid path arguments.
+        return False
+
+    if rel_path == os.curdir:
+        return allow_same
+    return rel_path != os.pardir and not rel_path.startswith(os.pardir + os.sep)
+
+
+def validate_windows_path_component(name):
+    """Reject Windows names that may resolve to a different target."""
+    if (':' in name or name.startswith(' ') or name.endswith(' ') or name.endswith('.')
+            or is_windows_device_name(name)):
+        raise utils.TrzszError('Invalid path component %r' % (name, ), trace=False)
+
+
+def is_windows_device_name(name):
+    # Windows reserves device names even when followed by an extension.
+    base = name.split('.', 1)[0].rstrip(' .').upper()
+    if base in ('CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'):
+        return True
+
+    for prefix in ('COM', 'LPT'):
+        if base.startswith(prefix) and base[len(prefix):] in ('1', '2', '3', '4', '5', '6', '7', '8', '9', u'\u00b9',
+                                                              u'\u00b2', u'\u00b3'):
+            return True
+    return False
+
+
+def validate_path_component(name):
+    """Raise TrzszError if name is not exactly one path component."""
+    if (not isinstance(name, string_types) or not name or name in ('.', '..') or '/' in name or '\\' in name
+            or '\x00' in name or os.path.isabs(name) or os.path.splitdrive(name)[0]):
+        raise utils.TrzszError('Invalid path component %r' % (name, ), trace=False)
+
+    if utils.IS_RUNNING_ON_WINDOWS:
+        validate_windows_path_component(name)
+
+
+def _same_file_mode(info, mode):
+    current = info.st_mode & 0o777
+    if utils.IS_RUNNING_ON_WINDOWS:
+        # Windows os.chmod() only uses the owner-write bit to control the
+        # read-only attribute. Other POSIX permission bits have no effect.
+        return (current & 0o200) == (mode & 0o200)
+    return current == mode
+
+
+def _get_file_mode(perm, default_mode, minimum_mode):
+    if perm is None:
+        return default_mode
+    if isinstance(perm, bool) or not isinstance(perm, integer_types) or perm < 0:
+        raise utils.TrzszError('Invalid file permissions', trace=False)
+    return (perm & 0o777) | minimum_mode
+
+
+def _lstat_path(path):
+    try:
+        return os.lstat(path)
+    except (IOError, OSError) as ex:
+        if ex.errno == errno.ENOENT:
+            return None
+        raise utils.TrzszError('Lstat path [%s] failed: %s' % (path, ex), trace=False)
+
+
+def _is_unsupported_reparse_point(path, info):
+    """Detect Windows reparse points other than ordinary symbolic links."""
+    if not utils.IS_RUNNING_ON_WINDOWS or stat.S_ISLNK(info.st_mode):
+        return False
+
+    # Python 3.5+ exposes the Windows file attributes in stat_result.
+    attributes = getattr(info, 'st_file_attributes', None)
+    if attributes is not None:
+        return bool(attributes & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+
+    # Python 2.7 does not expose st_file_attributes. Check the attribute
+    # directly so junctions and unknown reparse points are not followed.
+    try:
+        import ctypes
+
+        try:
+            unicode_type = unicode
+        except NameError:  # Python 3
+            unicode_type = str
+        if not isinstance(path, unicode_type):
+            encoding = sys.getfilesystemencoding() or 'mbcs'
+            path = path.decode(encoding)
+
+        get_attributes = ctypes.windll.kernel32.GetFileAttributesW
+        get_attributes.argtypes = [ctypes.c_wchar_p]
+        get_attributes.restype = ctypes.c_uint32
+        attributes = get_attributes(path)
+        if attributes == 0xFFFFFFFF:
+            # If an existing path cannot be inspected, fail closed.
+            return True
+        return bool(attributes & 0x400)
+    except Exception:
+        return True
+
+
+def _remove_symlink(path):
+    try:
+        os.unlink(path)
+    except (IOError, OSError) as unlink_error:
+        if utils.IS_RUNNING_ON_WINDOWS:
+            # Windows removes directory symlinks with RemoveDirectory.
+            try:
+                os.rmdir(path)
+                return
+            except (IOError, OSError):
+                pass
+        raise utils.TrzszError(
+            'Remove symlink [%s] failed: %s' % (path, unlink_error),
+            trace=False,
+        )
+
+
+def _check_create_path(path, root_path, local_name):
+    validate_path_component(local_name)
+    local_path = os.path.join(root_path, local_name)
+    if (not is_path_within_dir(local_path, root_path, False) or not is_path_within_dir(path, local_path, True)):
+        raise utils.TrzszError('Invalid destination path: %s' % path, trace=False)
+
+
+def get_new_name(root_path, name):
+    validate_path_component(name)
+
+    path = os.path.join(root_path, name)
+    if _lstat_path(path) is None:
         return name
+
     for i in range(1000):
         new_name = '%s.%d' % (name, i)
-        if not os.path.exists(os.path.join(path, new_name)):
+        if _lstat_path(os.path.join(root_path, new_name)) is None:
             return new_name
     raise utils.TrzszError('Fail to assign new file name', trace=False)
 
 
-def do_create_file(path):
+def do_create_file(path, root_path, local_name, perm=None):
+    _check_create_path(path, root_path, local_name)
+
+    info = _lstat_path(path)
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            _remove_symlink(path)
+        elif _is_unsupported_reparse_point(path, info):
+            raise utils.TrzszError('Not a regular file: %s' % path, trace=False)
+        elif not stat.S_ISREG(info.st_mode):
+            raise utils.TrzszError('Not a regular file: %s' % path, trace=False)
+        elif perm is not None:
+            file_mode = _get_file_mode(perm, 0o644, 0o600)
+            if not _same_file_mode(info, file_mode):
+                try:
+                    os.chmod(path, file_mode)
+                except (IOError, OSError) as ex:
+                    raise utils.TrzszError('Chmod path [%s] failed: %s' % (path, ex), trace=False)
+
+    file_mode = _get_file_mode(perm, 0o644, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, 'O_BINARY'):
+        flags |= os.O_BINARY
+
+    fd = None
     try:
-        file = open(path, 'wb')  # pylint: disable=consider-using-with
+        fd = os.open(path, flags, file_mode)
+        file_obj = os.fdopen(fd, 'wb')  # pylint: disable=consider-using-with
+        fd = None
         utils.add_created_files(path)
-        return file
-    except IOError as ex:
-        if ex.errno == 21 or (utils.IS_RUNNING_ON_WINDOWS and os.path.isdir(path)):
+        return file_obj
+    except (IOError, OSError) as ex:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if ex.errno == getattr(errno, 'EISDIR', -1) or (utils.IS_RUNNING_ON_WINDOWS and os.path.isdir(path)):
             err_msg = 'Is a directory: %s' % path
-        elif ex.errno == 13:
+        elif ex.errno in (errno.EACCES, errno.EPERM):
             err_msg = 'No permission to write: %s' % path
         else:
             err_msg = str(ex)
         raise utils.TrzszError(err_msg, trace=False)
 
 
-def do_create_directory(path):
-    if not os.path.exists(path):
-        try:
-            os.makedirs(path, 0o755)
-            utils.add_created_files(path)
+def do_create_directory(path, root_path, local_name, perm=None):
+    _check_create_path(path, root_path, local_name)
+
+    info = _lstat_path(path)
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            _remove_symlink(path)
+        elif _is_unsupported_reparse_point(path, info):
+            raise utils.TrzszError('Not a directory: %s' % path, trace=False)
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise utils.TrzszError('Not a directory: %s' % path, trace=False)
+            if perm is not None:
+                dir_mode = _get_file_mode(perm, 0o755, 0o700)
+                if not _same_file_mode(info, dir_mode):
+                    try:
+                        os.chmod(path, dir_mode)
+                    except (IOError, OSError) as ex:
+                        raise utils.TrzszError('Chmod path [%s] failed: %s' % (path, ex), trace=False)
             return
-        except OSError:
-            raise utils.TrzszError("Fail to create directory: %s" % path, trace=False)
-    if not os.path.isdir(path):
-        raise utils.TrzszError('Not a directory: %s' % path, trace=False)
+
+    dir_mode = _get_file_mode(perm, 0o755, 0o700)
+    try:
+        os.mkdir(path, dir_mode)
+    except (IOError, OSError) as ex:
+        raise utils.TrzszError('Fail to create directory: %s: %s' % (path, ex), trace=False)
+    utils.add_created_files(path)
 
 
-def create_file(path, file_name):
+def create_file(root_path, file_name):
+    validate_path_component(file_name)
     if utils.CONFIG.overwrite:
         local_name = file_name
     else:
-        local_name = get_new_name(path, file_name)
-    file = do_create_file(os.path.join(path, local_name))
-    return file, local_name
+        local_name = get_new_name(root_path, file_name)
+    path = os.path.join(root_path, local_name)
+    file_obj = do_create_file(path, root_path, local_name)
+    return file_obj, local_name
 
 
+# Each transfer runs in a separate process, and recv_files() is called only once.
+# The mapping is discarded when the process exits.
 file_name_map = {}
 
 
-def create_dir_or_file(path, file):
-    if 'path_name' not in file or 'path_id' not in file or 'is_dir' not in file or len(file['path_name']) < 1:
-        raise utils.TrzszError('Invalid name: %s' % path, trace=False)
+def create_dir_or_file(root_path, file_info):
+    if not isinstance(file_info, dict):
+        raise utils.TrzszError('Invalid file metadata', trace=False)
+    if ('path_name' not in file_info or 'path_id' not in file_info or 'is_dir' not in file_info):
+        raise utils.TrzszError('Invalid file metadata', trace=False)
 
-    file_name = file['path_name'][-1]
+    path_name = file_info['path_name']
+    path_id = file_info['path_id']
+    is_dir = file_info['is_dir']
+    perm = file_info.get('perm')
+    if not isinstance(path_name, list) or not path_name:
+        raise utils.TrzszError('Invalid file metadata', trace=False)
+    if isinstance(path_id, bool) or not isinstance(path_id, integer_types) or path_id < 0:
+        raise utils.TrzszError('Invalid file metadata', trace=False)
+    if not isinstance(is_dir, bool):
+        raise utils.TrzszError('Invalid file metadata', trace=False)
+    if perm is not None and (isinstance(perm, bool) or not isinstance(perm, integer_types) or perm < 0):
+        raise utils.TrzszError('Invalid file metadata', trace=False)
 
+    for component in path_name:
+        validate_path_component(component)
+
+    remote_root_name = path_name[0]
+    file_name = path_name[-1]
     if utils.CONFIG.overwrite:
-        local_name = file['path_name'][0]
+        local_name = remote_root_name
+    elif path_id in file_name_map:
+        local_name = file_name_map[path_id]
     else:
-        if file['path_id'] in file_name_map:
-            local_name = file_name_map[file['path_id']]
-        else:
-            local_name = get_new_name(path, file['path_name'][0])
-            file_name_map[file['path_id']] = local_name
+        local_name = get_new_name(root_path, remote_root_name)
+        file_name_map[path_id] = local_name
 
-    if len(file['path_name']) > 1:
-        parent_path = os.path.join(path, local_name, *file['path_name'][1:-1])
-        do_create_directory(parent_path)
-        full_path = os.path.join(parent_path, file_name)
+    path = os.path.join(root_path, local_name)
+    if len(path_name) > 1:
+        # Check and create each parent component separately. Lstat in
+        # do_create_directory() must see each symlink before it can be followed
+        # as an intermediate component of a deeper path.
+        do_create_directory(path, root_path, local_name)
+        for component in path_name[1:-1]:
+            path = os.path.join(path, component)
+            do_create_directory(path, root_path, local_name)
+        full_path = os.path.join(path, file_name)
     else:
-        full_path = os.path.join(path, local_name)
+        full_path = path
 
-    if file['is_dir']:
-        do_create_directory(full_path)
+    if is_dir:
+        do_create_directory(full_path, root_path, local_name, perm)
         return None, local_name, file_name
-    file = do_create_file(full_path)
-    return file, local_name, file_name
+
+    file_obj = do_create_file(full_path, root_path, local_name, perm)
+    return file_obj, local_name, file_name
 
 
-def recv_file_name(path, callback):
+def recv_file_name(root_path, callback):
     if utils.CONFIG.directory:
         json_name = utils.recv_json('NAME')
-        file, local_name, file_name = create_dir_or_file(path, json_name)
+        file_obj, local_name, file_name = create_dir_or_file(root_path, json_name)
     else:
         file_name = utils.recv_string('NAME')
-        file, local_name = create_file(path, file_name)
-    utils.send_string('SUCC', local_name)
-    if callback:
-        callback.on_name(file_name)
-    return file, local_name
+        file_obj, local_name = create_file(root_path, file_name)
+    try:
+        utils.send_string('SUCC', local_name)
+        if callback:
+            callback.on_name(file_name)
+    except Exception:
+        if file_obj is not None:
+            try:
+                file_obj.close()
+            except Exception:
+                pass
+        raise
+    return file_obj, local_name
 
 
 def recv_file_size(callback):
     file_size = utils.recv_integer('SIZE')
+    if file_size < 0:
+        raise utils.TrzszError('Invalid file size: %s' % file_size, trace=False)
     utils.send_integer('SUCC', file_size)
     if callback:
         callback.on_size(file_size)
     return file_size
 
 
-def recv_file_data(file, size, callback):
+def recv_file_data(file_obj, size, callback):
     step = 0
     if callback:
         callback.on_step(step)
@@ -353,7 +593,7 @@ def recv_file_data(file, size, callback):
     while step < size:
         begin_time = time.time()
         data = utils.recv_data()
-        file.write(data)
+        file_obj.write(data)
         step += len(data)
         if callback:
             callback.on_step(step)
@@ -375,21 +615,26 @@ def recv_file_md5(digest, callback):
 
 
 def recv_files(dest_path, callback=None):
+    try:
+        root_path = os.path.abspath(dest_path)
+    except (OSError, TypeError, ValueError, AttributeError) as ex:
+        raise utils.TrzszError('Invalid destination directory [%s]: %s' % (dest_path, ex), trace=False)
+
     num = recv_file_num(callback)
 
     local_list = []
     for _ in range(num):
-        file, local_name = recv_file_name(dest_path, callback)
+        file_obj, local_name = recv_file_name(root_path, callback)
 
         if local_name not in local_list:
             local_list.append(local_name)
 
-        if not file:
+        if file_obj is None:
             continue
 
-        with file:
+        with file_obj:
             size = recv_file_size(callback)
-            md5 = recv_file_data(file, size, callback)
+            md5 = recv_file_data(file_obj, size, callback)
 
         recv_file_md5(md5, callback)
 
